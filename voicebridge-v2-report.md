@@ -1,0 +1,94 @@
+# VoiceBridge v2 — Audit, Changes, and Test Evidence
+
+Updated notebook: `voicebridge_full_ready_v2.ipynb` (31 cells, no stale outputs).
+Updated extension: `voicebridge-extension-v0.3.3.zip` (required — v0.2.1 cannot authenticate to the v2 bridge).
+Full change log, Colab instructions, model audit, and limitations also live in the notebook's Appendix cell.
+
+## What the audit of the uploaded v1 actually found (evidence, not guesses)
+
+- **Callback crash** (`Cannot read properties of undefined (reading 'ok')`): v1 JS did
+  `const d = res.data['application/json']` with no null check. Any non-standard Colab reply
+  envelope (error, `text/plain`, empty) makes `d` undefined and `d.ok` throws.
+- **`max_length` vs `max_new_tokens`**: v1's own self-test output shows the Transformers warning
+  on every call, and `translate()` used `max_length=256` (prompt + output). Also
+  `websockets==17.2` produced pip dependency errors against Colab's `google-genai` /
+  `langgraph-sdk` / `google-adk` (visible in v1's bridge-cell output).
+- **Fixed-filename races**: `chunk.webm`, `tts_{lang}.mp3`, `live_{target}.wav` shared by all chunks.
+- **Bridge duplicated the whole pipeline** and reloaded M2M100 a second time.
+- **No auth**: the public tunnel URL alone gave anyone free inference on the Colab GPU.
+- **Loopback test failed in the uploaded file itself**: `gaierror: Name or service not known`
+  — it tested only through the (dead) tunnel hostname, never the local server.
+- **Playback**: the Colab panel played every clip immediately with `new Audio(...)` (overlap,
+  out-of-order); the extension waited forever on one lost clip.
+- **Self-test honesty**: v1's own recorded output was 6/6 PASS but English WER **42.9%** on
+  synthetic edge-tts audio — reported, not hidden, in v2.
+
+## What v2 changes (headline)
+
+Callback parsing handles every Colab envelope · `max_new_tokens` only (both models'
+`generation_config.max_length` cleared) · `websockets==15.0.1` (fits Colab's pinned deps) ·
+energy VAD with hangover + silence-skip · `_INFER_LOCK` serializes inference, `mt_tok.src_lang`
+set/restore per call · uuid-unique temp files + cleanup · edge-tts timeout/retry/MP3 validation,
+degrades to text-only · same-language echo guard · structured `_Metrics` (p50/p95, GPU/RSS) ·
+per-run token auth (`auth_required` → `auth` → `ready`), validation, rate limit, 3-connection cap,
+180 s idle timeout, backpressure, per-chunk error isolation · bridge reuses Step-4/5 code ·
+local-first loopback + unauthenticated-rejection check · 42 model-free tests · benchmark cell ·
+`stop_all()` shutdown · extension v0.3.0 (token field, auth ordering, stall-proof playback).
+
+Model stack **unchanged on purpose**: Whisper-small + M2M100-418M + edge-tts.
+Alternatives were rejected on Colab-fit evidence (see Appendix): faster-whisper/ctranslate2 fails
+on Colab's current image, Kokoro has no cp313 wheels, SeamlessM4T/NLLB exceed the free-tier budget.
+edge-tts is a **hosted service, not open-source weights** — it needs internet and can time out.
+
+## Test evidence (all run against the final files — nothing faked)
+
+| Check | Result |
+|---|---|
+| Notebook nbformat validation + all 16 code cells compile (shell lines stripped) | PASS, 0 stale outputs |
+| Notebook Step-10 tests, executed with stubbed torch (no models): VAD, metrics percentiles, WS validation, auth, same-lang guard, filenames, WAV/MP3 validation, playback ordering, silence/malformed chunks, lock serialization, temp cleanup | **42/42 PASS** |
+| WS integration: real local WebSocket (websockets 15.0.1), notebook's own `_ws_handler`, stubbed inference: auth_required first, wrong-token rejection, unauth chunk rejection, ready/config/ping, bad-JSON + bad-lang errors, chunk result + seq echo, rate limiting, 4th-connection refusal | **12/12 PASS** |
+| Extension v0.3.0 JS: functional harness (stubbed DOM/WS/Audio): auth ordering (nothing before auth, config after ready), out-of-order playback, duplicate guard, empty-clip advance, errored-seq skip, auth_failed handling | **11/11 PASS** |
+| Mic-panel JS syntax (`node --check`), extension JS syntax | PASS |
+| Colab mic-panel JS: same `vbParseResult` fix as the callback bug | verified by inspection + syntax check |
+
+## NOT verified here — needs Amin in Colab (manual tests)
+
+- [ ] Fresh-runtime **Run all**: Step-6 self-test 6/6 PASS on a real T4/CPU.
+- [ ] Live mic: Start → speak → ordered playback → Stop releases the mic (browser mic icon clears).
+- [ ] Extension v0.3.0 end-to-end: URL + token → Connect → Start → two-way en↔zh conversation, no echo loop.
+- [ ] Step-11 benchmark: record *your* ASR/MT/TTS/RTF numbers (no numbers are claimed for v2 anywhere).
+- [ ] Long session: 15+ min continuous use, no memory growth (Step-12 diagnostics).
+- [ ] Meeting audio: **not supported** — remote-participant capture needs tab capture and is untested/ unclaimed.
+
+## Known limitations (short version — full list in the Appendix)
+
+No true streaming TTS (per-chunk audio, not per-word) · 1–2 s latency is a goal, not a guarantee
+(edge-tts network time usually dominates; CPU Whisper is slower than T4) · Colab recycles kill the
+tunnel URL + token (re-run the bridge cell) · token is demo-grade shared-secret auth, not production
+security · meeting/Zoom/Meet remote-audio integration is **not** implemented or claimed.
+
+## v0.3.1 (2026-10-14, after Amin's "Start does nothing" report)
+
+Diagnosis: v0.3.0 logged nothing between the Start click and the mic permission resolving, so a pending/unanswered browser permission prompt looked exactly like a dead button. Fix: Start now logs "Requesting microphone access…" immediately, the permission prompt times out after 20 s with a clear message, and uncaught page errors are surfaced in the event log. Extension JS harness: 13/13 PASS (incl. new Start-feedback tests).
+
+## v0.3.2 (2026-10-14, Amin's "nothing in the caption" report)
+
+Root cause fixed: Chrome can start the AudioContext suspended (autoplay policy, especially after the getUserMedia await) — a suspended context never runs the capture worklet, so zero audio chunks are ever sent and captions stay empty with no error at all. The context is now resumed, and the "Streaming started" log reports the audio state + sample rate. Extension JS harness: 15/15 PASS.
+
+## v0.3.3 (2026-10-14, Amin's console errors)
+
+Real root cause, from the console: the mic-capture AudioWorklet was built from a `blob:` URL, which the extension Content Security Policy (`script-src 'self'`) blocks — "Failed to load worklet module script". The worklet never loaded, zero audio chunks were ever sent, captions stayed empty. (The earlier "suspended AudioContext" theory was wrong; the console evidence overruled it.) Fix: the worklet ships as `pcm-worklet.js` and loads via `chrome.runtime.getURL()` (satisfies `script-src 'self'`); a worklet load failure now logs visibly instead of failing silently. Extension JS harness: 15/15 PASS.
+
+## Step 13 - Wav2Lip lip-sync add-on (2026-11-30)
+
+Amin's decision (2026-11-30, after a 6-model comparison): use **Wav2Lip first** as the lip-sync baseline for the FYP; **MuseTalk** (MIT, real-time, sharper) is the planned upgrade, to be compared on the same clip + audio. LatentSync = demo-video only; SadTalker = wrong task (photo animation); VideoReTalking = comparison only; NeRF models = per-person training, skipped.
+
+Notebook change: v2 grew 31 -> **35 cells**. New Step 13 (cells 30-33, before the Appendix): intro markdown, `lipsync.py` (setup + `lip_sync(face, audio)`), demo markdown, `lipsync_demo.py` (EN text -> ZH voice via the existing pipeline -> lip-synced video; prints SKIPPED with instructions if no `/content/face.mp4` exists - never fakes a result).
+
+Key engineering calls, verified against the actual repo (cloned and read locally, not from memory):
+- Wav2Lip's `requirements.txt` pins torch==1.1.0 / numpy==1.17.1 / librosa==0.7.0 / numba==0.48 (2020) - **not installed**; it would break the notebook's working Colab environment. The inference code only needs torch, cv2, librosa, scipy, tqdm - all already on Colab. Only addition: `gdown`, installed only if missing.
+- Checkpoint: official Wav2Lip + GAN file (Google Drive id from the project README), size-verified >100 MB after download; s3fd face-detector weights from the official Adrian Bulat URL, size-verified >50 MB.
+- Batch sizes set for a free T4 (wav2lip 16 vs repo default 128; face-det 8). Inference runs as a subprocess in the repo dir with `TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1` (the 2020 checkpoint predates torch's weights-only default; official source only).
+- Face files are copied to a dot-free clean name because `inference.py` parses extensions with `split('.')`.
+
+Status: cells compile, notebook validates (nbformat 4.5, no stale outputs). **Not yet run on Colab** - first live run is Amin's: Run all, then Step 13 demo with a face video. License reminder: Wav2Lip is research/non-commercial only - FYP demo and evaluation use is fine; it must not ship in a paid product.
