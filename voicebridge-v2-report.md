@@ -92,3 +92,16 @@ Key engineering calls, verified against the actual repo (cloned and read locally
 - Face files are copied to a dot-free clean name because `inference.py` parses extensions with `split('.')`.
 
 Status: cells compile, notebook validates (nbformat 4.5, no stale outputs). **Not yet run on Colab** - first live run is Amin's: Run all, then Step 13 demo with a face video. License reminder: Wav2Lip is research/non-commercial only - FYP demo and evaluation use is fine; it must not ship in a paid product.
+
+## Step 14 - MuseTalk LIVE lip-sync (2026-11-30)
+
+Amin's redirect (2026-11-30): he wants lip-sync **real-time in video** - camera on, face syncing while he talks - not Wav2Lip's record-then-process flow. Decision: **MuseTalk 1.5 becomes the main lip-sync model** (Step 14); Wav2Lip (Step 13) stays as the offline FYP comparison baseline.
+
+Notebook: 35 -> **40 cells**. Step 14 = intro md, `livetalk_setup.py`, `livetalk.py`, demo md, `livetalk_demo.py`.
+
+Verified from the actual MuseTalk repo (cloned and read locally):
+- Its requirements pin numpy==1.23.5 / tensorflow==2.12.0 / transformers==4.39.2 - uninstallable on Colab Python 3.13 and destructive to the main env. Solution: **isolated miniconda Python 3.10 env**, MuseTalk runs as a subprocess; the notebook env is untouched. TensorFlow skipped - grep confirms no inference code imports it. mmpose/mmcv/mmdet installed via openmim (needed for DWPose landmarks in preprocessing.py).
+- Realtime flow is avatar-based (`scripts/realtime_inference.py` + a generated `vb_live.yaml`): `record_face_clip()` captures 10 s from the notebook webcam (getUserMedia + MediaRecorder, same mechanism the Step-7 mic panel already proved in his Colab) -> `prepare_avatar()` once -> `live_lipsync(mp3)` per translated chunk. Batch size forced to 8 (default 20 risks OOM on a T4 next to Whisper + M2M100). v1.5 weights only (~4 GB via huggingface_hub snapshot_download + gdown/curl for face-parse), not the full download_weights.sh set.
+- Honest scope, written into the notebook itself: the avatar is his recorded clip re-animated per chunk, a few seconds behind the live speech, in sync with the translated voice. Zero-delay frame streaming is not claimed.
+
+Status: cells compile, notebook validates. **Not yet run on Colab** - setup is a one-time ~10-20 min install per runtime; first live run is Amin's, on a T4.
