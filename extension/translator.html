@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>VoiceBridge AI — Realtime Translator</title>
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; margin: 0; background: #0f1420; color: #e8ecf4; }
+  header { padding: 14px 20px; background: #161d2e; display: flex; align-items: center; gap: 12px; border-bottom: 1px solid #263049; }
+  header h1 { font-size: 18px; margin: 0; }
+  .pill { font-size: 12px; padding: 4px 12px; border-radius: 999px; background: #3a4358; }
+  .pill.connecting { background: #8a6d1c; } .pill.connected { background: #1d6b3a; } .pill.error { background: #8a2b2b; }
+  main { display: grid; grid-template-columns: 1fr 340px; gap: 16px; padding: 16px 20px; max-width: 1100px; margin: 0 auto; }
+  .card { background: #161d2e; border: 1px solid #263049; border-radius: 12px; padding: 14px; margin-bottom: 14px; }
+  .card h2 { font-size: 14px; margin: 0 0 10px; color: #9fb2d8; text-transform: uppercase; letter-spacing: .5px; }
+  label { font-size: 12px; color: #9fb2d8; display: block; margin: 8px 0 4px; }
+  input[type=text], select { width: 100%; padding: 8px 10px; border-radius: 8px; border: 1px solid #2c3650; background: #0f1420; color: #e8ecf4; font-size: 14px; }
+  .row { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+  button { padding: 9px 16px; border: 0; border-radius: 8px; font-size: 14px; cursor: pointer; background: #2c3650; color: #e8ecf4; }
+  button.primary { background: #2f6fed; } button.danger { background: #b03a3a; }
+  button:disabled { opacity: .45; cursor: default; }
+  .caps { min-height: 90px; font-size: 17px; line-height: 1.5; }
+  .caps .line { padding: 6px 0; border-bottom: 1px dashed #263049; }
+  .caps .line:last-child { border: 0; }
+  .seq { color: #5b6b8c; font-size: 11px; margin-right: 6px; }
+  #latency { font-size: 12px; color: #9fb2d8; margin-top: 8px; }
+  /* Avatar fallback: simple animated face */
+  #avatarWrap { text-align: center; }
+  #avatar { width: 180px; height: 180px; margin: 0 auto; }
+  #mouth { transition: height .12s; }
+  .talking #mouth { animation: talk .28s infinite alternate; }
+  @keyframes talk { from { height: 6px; } to { height: 26px; } }
+  #log { font-size: 12px; max-height: 220px; overflow-y: auto; }
+  #log .err { color: #ff9a9a; }
+  .hint { font-size: 12px; color: #8b98b8; margin-top: 8px; line-height: 1.5; }
+  .checkrow { display: flex; align-items: center; gap: 6px; margin-top: 10px; font-size: 13px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>🌉 VoiceBridge AI</h1>
+  <span id="status" class="pill disconnected">Disconnected</span>
+</header>
+<main>
+  <div>
+    <div class="card">
+      <h2>Connection</h2>
+      <label for="backendUrl">Colab backend URL (the BACKEND URL printed by the notebook's bridge cell)</label>
+      <input type="text" id="backendUrl" placeholder="https://something.trycloudflare.com">
+      <label for="accessToken">Access token (printed by the bridge cell — changes every run)</label>
+      <input type="password" id="accessToken" placeholder="paste the ACCESS TOKEN from the Colab bridge cell" autocomplete="off">
+      <div class="row">
+        <button id="btnConnect" class="primary">Connect</button>
+        <button id="btnDisconnect">Disconnect</button>
+      </div>
+      <div class="checkrow"><input type="checkbox" id="autoReconnect" checked><label for="autoReconnect" style="margin:0">Auto-reconnect if Colab drops</label></div>
+      <div class="hint">In Colab, run the extension-bridge cell (Step 8) and paste the printed <b>BACKEND URL</b> and <b>ACCESS TOKEN</b> here. If Colab disconnects, the app retries automatically.</div>
+    </div>
+
+    <div class="card">
+      <h2>Live translation</h2>
+      <div class="row" style="margin-top:0">
+        <div style="flex:1"><label for="srcLang">Source language</label>
+          <select id="srcLang"><option value="auto">Auto-detect</option><option value="en">English</option><option value="zh">中文 (Mandarin)</option><option value="ar">العربية (Arabic)</option></select></div>
+        <div style="flex:1"><label for="tgtLang">Target language</label>
+          <select id="tgtLang"><option value="zh">中文 (Mandarin)</option><option value="en">English</option><option value="ar">العربية (Arabic)</option></select></div>
+      </div>
+      <div class="row">
+        <button id="btnStart" class="primary">▶ Start</button>
+        <button id="btnStop" class="danger" disabled>⏹ Stop</button>
+      </div>
+      <div class="checkrow"><input type="checkbox" id="lipSync"><label for="lipSync" style="margin:0">Lip-sync video (MuseTalk) — your face speaks the translation</label></div>
+      <div class="hint">Speak after pressing Start. Audio is sent in 2-second chunks; translated speech plays back in order. Lip-sync needs Step 14 (MuseTalk) run in the notebook with your avatar prepared — each chunk then takes a few seconds longer and arrives as video. If lip-sync fails for a chunk, you still hear the audio.</div>
+    </div>
+
+    <div class="card">
+      <h2>Source captions</h2>
+      <div id="srcCap" class="caps"><div class="line" style="color:#5b6b8c">—</div></div>
+    </div>
+    <div class="card">
+      <h2>Translated captions</h2>
+      <div id="tgtCap" class="caps"><div class="line" style="color:#5b6b8c">—</div></div>
+      <div id="latency"></div>
+    </div>
+
+    <div class="card">
+      <h2>Event log</h2>
+      <div id="log"></div>
+    </div>
+  </div>
+
+  <div>
+    <div class="card" id="avatarWrap">
+      <h2>Avatar / video preview</h2>
+      <video id="lipVideo" playsinline style="display:none;width:100%;border-radius:10px;background:#000"></video>
+      <div id="avatar">
+        <svg viewBox="0 0 180 180" width="180" height="180">
+          <circle cx="90" cy="90" r="80" fill="#2c3650"/>
+          <circle cx="62" cy="72" r="10" fill="#e8ecf4"/>
+          <circle cx="118" cy="72" r="10" fill="#e8ecf4"/>
+          <circle cx="62" cy="72" r="4" fill="#0f1420"/>
+          <circle cx="118" cy="72" r="4" fill="#0f1420"/>
+          <rect id="mouth" x="65" y="118" width="50" height="6" rx="8" fill="#e8ecf4"/>
+        </svg>
+      </div>
+      <div class="hint">With lip-sync on, your MuseTalk face appears above and speaks each chunk (the video carries its own audio). Otherwise the avatar animates while translated speech plays.</div>
+    </div>
+  </div>
+</main>
+<script src="translator.js"></script>
+</body>
+</html>

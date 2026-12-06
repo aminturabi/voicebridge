@@ -1,0 +1,1 @@
+{"action":{"default_title":"Open VoiceBridge AI"},"background":{"service_worker":"background.js"},"description":"Realtime multilingual speech translation (English / Mandarin / Arabic) with optional MuseTalk lip-sync video, powered by your Colab backend. Requires the v2 bridge access token.","manifest_version":3,"name":"VoiceBridge AI","permissions":[],"version":"0.4.0"}

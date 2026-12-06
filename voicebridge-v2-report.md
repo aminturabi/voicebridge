@@ -105,3 +105,17 @@ Verified from the actual MuseTalk repo (cloned and read locally):
 - Honest scope, written into the notebook itself: the avatar is his recorded clip re-animated per chunk, a few seconds behind the live speech, in sync with the translated voice. Zero-delay frame streaming is not claimed.
 
 Status: cells compile, notebook validates. **Not yet run on Colab** - setup is a one-time ~10-20 min install per runtime; first live run is Amin's, on a T4.
+
+## Extension lip-sync wiring - bridge v2.1 + extension v0.4.0 (2026-12-06)
+
+Amin asked whether the models work in the extension so he can test voice + translation + lip-sync together. They did not - Steps 13/14 were notebook-only. Built and tested the full wiring:
+
+- **Persistent MuseTalk worker** (new `vb_musetalk_worker.py`, written into the MuseTalk dir by Step 14): loads the v1.5 models ONCE and renders per request over stdin/stdout JSON lines. This fixes a real flaw in the first Step 14 design: calling `realtime_inference.py` per chunk would reload ~4 GB of models every chunk (20-60 s each). `live_lipsync()` now goes through the worker; `prepare_avatar()` still uses the one-shot CLI. Also fixed: avatar outputs actually land in `MuseTalk/results/v15/avatars/<id>/` (the repo hardcodes `./results`, ignoring `--result_dir`) - the file search now looks there.
+- **Bridge v2.1** (Step 8): config accepts `lipsync: true` (read from the raw message, validator unchanged); per chunk, after the normal pipeline result, `_attach_lipsync()` re-synthesizes the translation and renders it via Step 14's `live_lipsync()` - looked up lazily in notebook globals because Step 14 runs after Step 8 - and attaches `video_b64` (mp4, audio muxed in, 8 MB cap) + `latency.lipsync`. Every failure mode degrades to audio-only with a `lipsync_error` note; the voice path can never be blocked by video. `/health` reports version 2.1 + `lipsync_loaded`; `/api/lipsync` now reports status (200 when loaded) instead of the old blanket 501.
+- **Extension v0.4.0**: "Lip-sync video (MuseTalk)" toggle sent with config; results enter the same ordered playback queue as media items - a clip with video plays in the panel's `<video>` element (its own muxed audio, so lips and voice stay together) instead of the separate audio; video playback failure falls back to that clip's audio; `lipsync_error` is logged per clip. The stale v0.2.1 sources that were sitting in `~/workspace/voicebridge-extension/` were replaced with the true v0.3.3 base before editing - that folder is now the canonical extension source.
+
+Tests (all with stubbed ML - the real MuseTalk render still needs Amin's Colab T4 run):
+- `test_bridge_lipsync.py`: real websockets 15.0.1 server + client, 8/8 PASS - auth/config/chunk with video attached, lipsync off = no video, render exception = audio intact + error note, Step 14 missing = available=false + graceful audio-only, health + status routes.
+- `test_extension_lipsync.py` (Playwright, real Chromium): PASS - toggle sends lipsync:true, a real mp4 result plays in the video element and advances the ordered queue, audio-only and lipsync_error clips still play as audio, zero page errors. The pre-existing v0.3.x DOM regression test also passes against the v0.4.0 page.
+
+Status: code complete and protocol-tested. End-to-end with a REAL MuseTalk render inside the extension is still pending Amin's first Colab run (Step 14 setup + avatar prep, then extension v0.4.0 with the toggle on).

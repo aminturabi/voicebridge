@@ -14,7 +14,7 @@ https://colab.research.google.com/github/aminturabi/voicebridge/blob/main/voiceb
 - **ASR:** OpenAI Whisper-small (transformers, pure torch)
 - **Translation:** Meta M2M100-418M - one model, all 6 directions, no English pivot
 - **Voices:** Microsoft edge-tts (hosted service - Aria en-US, Xiaoxiao zh-CN, Zariyah ar-SA)
-- **Lip-sync:** MuseTalk 1.5 live mode (Step 14, isolated Python 3.10 env - camera clip becomes an avatar, each translated chunk is rendered on your face); Wav2Lip + GAN as the offline baseline (Step 13)
+- **Lip-sync:** MuseTalk 1.5 live mode (Step 14, isolated Python 3.10 env - camera clip becomes an avatar, each translated chunk is rendered on your face); Wav2Lip + GAN as the offline baseline (Step 13). Also wired into the Chrome extension v0.4.0 (bridge v2.1): tick "Lip-sync video" and every translated chunk arrives as your synced face video
 - **Bridge:** token-authenticated WebSocket server + Cloudflare tunnel for the Chrome extension (extension v0.3.3 required)
 
 ## Honest limits
