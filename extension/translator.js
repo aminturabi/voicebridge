@@ -1,4 +1,7 @@
 // VoiceBridge AI — translator app logic (Manifest V3, no build step).
+// v0.5.0: video-call UI (light theme, call stage, subtitle overlay, self-view)
+// + in-extension face capture: records a 10 s camera clip and uploads it to
+// the bridge, which prepares the MuseTalk avatar from it.
 const $ = (id) => document.getElementById(id);
 
 let ws = null;
@@ -7,9 +10,9 @@ let streaming = false;
 let micStream = null;
 let audioCtx = null;
 let workletNode = null;
-let playQueue = [];       // {seq, b64} waiting to play
+let playQueue = [];       // {seq, b64, videoB64} waiting to play
 let playing = false;
-let expectedSeq = 0;      // next sequence number to play (keeps audio in order)
+let expectedSeq = 0;      // next sequence number to play (keeps media in order)
 let reconnectTimer = null;
 let reconnectDelay = 1000;
 let backendUrl = "";
@@ -20,6 +23,9 @@ let skippedSeqs = new Set();
 let currentAudio = null;
 let currentVideo = null;
 let queueWaitSince = 0;
+let camStream = null;     // self-view / face-capture camera stream
+let capturing = false;
+const FACE_REC_MS = () => (window.__FACE_REC_MS || 10000);
 
 // ---- tiny helpers ---------------------------------------------------------
 function log(msg, cls = "") {
@@ -30,7 +36,6 @@ function log(msg, cls = "") {
   el.prepend(d);
   while (el.children.length > 200) el.lastChild.remove();
 }
-// v0.3.1: never fail silently — uncaught page errors show up in the event log.
 window.addEventListener("error", (ev) => { try { log("Page error: " + (ev.message || (ev.error && ev.error.message) || ev.error), "err"); } catch (_) {} });
 function setStatus(s) {
   const p = $("status");
@@ -59,15 +64,21 @@ function f32ToB64(f32) {
   for (let i = 0; i < bytes.length; i += 8192) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
   return btoa(bin);
 }
+function blobToB64(blob) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result).split(",", 2)[1] || "");
+    r.onerror = reject;
+    r.readAsDataURL(blob);
+  });
+}
 function b64ToBlob(b64, mime) {
   const bin = atob(b64);
   const bytes = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
   return new Blob([bytes], { type: mime });
 }
-function setAvatarTalking(on) {
-  $("avatarWrap").classList.toggle("talking", on);
-}
+function setFaceStatus(t) { $("faceStatus").textContent = t; }
 
 // ---- connection -----------------------------------------------------------
 function connect() {
@@ -103,8 +114,7 @@ function disconnect(silent) {
   if (ws) { ws.onclose = null; try { ws.close(); } catch {} ws = null; }
   if (!silent) { setStatus("disconnected"); log("Disconnected."); }
 }
-function scheduleReconnect() 
-{
+function scheduleReconnect() {
   if (authFailed) { log("Not retrying — authentication failed. Re-run the bridge cell and paste the NEW token."); return; }
   if (!$("autoReconnect").checked) { log("Auto-reconnect is off."); return; }
   clearTimeout(reconnectTimer);
@@ -121,13 +131,68 @@ function sendConfig() {
     type: "config",
     source_lang: $("srcLang").value,   // "auto" | "en" | "zh" | "ar"
     target_lang: $("tgtLang").value,
-    lipsync: $("lipSync").checked,     // v0.4.0: ask the bridge for MuseTalk video per chunk
+    lipsync: $("lipSync").checked,     // ask the bridge for MuseTalk video per chunk
   }));
 }
 
-// ---- microphone streaming (16 kHz mono PCM via AudioWorklet) --------------
+// ---- camera: self-view + face capture --------------------------------------
+async function openCamera() {
+  if (camStream) return camStream;
+  camStream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 }, audio: false });
+  return camStream;
+}
+function closeCamera() {
+  if (camStream) { camStream.getTracks().forEach((t) => t.stop()); camStream = null; }
+  $("selfVideo").style.display = "none";
+  $("camVideo").style.display = "none";
+}
+async function showSelfView() {
+  try {
+    const s = await openCamera();
+    const v = $("selfVideo");
+    v.srcObject = s; v.style.display = "block";
+    await v.play().catch(() => {});
+  } catch (_) { /* camera is cosmetic during a call — audio still works */ }
+}
+async function captureFace() {
+  if (capturing) return;
+  if (!ws || ws.readyState !== 1 || !authed) { log("Connect to the backend first, then set up your face.", "err"); return; }
+  let stream;
+  try {
+    stream = await openCamera();
+  } catch (e) { log("Camera blocked — allow camera access for this page, then try again.", "err"); return; }
+  capturing = true;
+  $("btnFace").disabled = true;
+  const cam = $("camVideo");
+  cam.srcObject = stream; cam.style.display = "block";
+  $("stagePlaceholder").style.display = "none";
+  await cam.play().catch(() => {});
+  const secs = Math.round(FACE_REC_MS() / 1000);
+  setFaceStatus(`Recording your face for ${secs}s — look at the camera, keep your whole face in frame, stay still-ish.`);
+  log(`📷 Recording your face (${secs}s)…`);
+  const rec = new MediaRecorder(stream, { mimeType: "video/webm" });
+  const chunks = [];
+  rec.ondataavailable = (e) => { if (e.data && e.data.size) chunks.push(e.data); };
+  const stopped = new Promise((r) => { rec.onstop = r; });
+  rec.start();
+  setTimeout(() => { try { rec.stop(); } catch {} }, FACE_REC_MS());
+  await stopped;
+  cam.style.display = "none";
+  if (!streaming) closeCamera(); else showSelfView();
+  try {
+    const b64 = await blobToB64(new Blob(chunks, { type: "video/webm" }));
+    setFaceStatus("Face recorded — sending it to the notebook and preparing your avatar. This takes 1-3 minutes, keep this tab open…");
+    log("📤 Face clip sent — preparing your avatar (1-3 min)…");
+    ws.send(JSON.stringify({ type: "avatar", format: "webm", video_b64: b64 }));
+  } catch (e) {
+    setFaceStatus("Could not send the face clip — try again.");
+    log("Face upload failed: " + (e && e.message || e), "err");
+    capturing = false; $("btnFace").disabled = false;
+  }
+  // capturing stays true until avatar_result arrives (or the user retries)
+}
 
-
+// ---- microphone streaming (16 kHz mono PCM via packaged AudioWorklet) -----
 async function start() {
   if (!ws || ws.readyState !== 1) { log("Connect to the backend first.", "err"); return; }
   if (!authed) { log("Still authenticating with the backend — wait a second and try again.", "err"); return; }
@@ -145,16 +210,9 @@ async function start() {
     return;
   }
   audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-  // v0.3.3: the worklet is a packaged file, loaded by URL. (A blob: URL was blocked
-  // by the extension's Content Security Policy: script-src 'self' — that was the
-  // "Failed to load worklet module script" console error, and the real reason
-  // captions stayed empty.)
   try {
     await audioCtx.audioWorklet.addModule(chrome.runtime.getURL("pcm-worklet.js"));
   } catch (e) { log("Audio capture failed to start (" + (e && e.message || e) + "). Reload the extension page and try again.", "err"); return; }
-  // v0.3.2: the context can start "suspended" (autoplay policy, especially after the
-  // getUserMedia await). A suspended context never runs the worklet -> zero chunks are
-  // ever sent -> captions stay empty with no error at all. Always resume it.
   try { if (audioCtx.state === "suspended") await audioCtx.resume(); } catch (_) {}
   const src = audioCtx.createMediaStreamSource(micStream);
   workletNode = new AudioWorkletNode(audioCtx, "vb-pcm");
@@ -163,7 +221,9 @@ async function start() {
   src.connect(workletNode);
   streaming = true; seq = 0; expectedSeq = 0; playQueue = []; skippedSeqs.clear(); queueWaitSince = 0;
   $("btnStart").disabled = true; $("btnStop").disabled = false;
-  log("🎙️ Streaming started — speak now. (mic audio: " + audioCtx.state + " @ " + audioCtx.sampleRate + " Hz)");
+  $("liveChip").style.display = "block";
+  showSelfView();
+  log("🎙️ Call started — speak now. (mic audio: " + audioCtx.state + " @ " + audioCtx.sampleRate + " Hz)");
 }
 function sendChunk(f32) {
   if (!streaming || !ws || ws.readyState !== 1) return;
@@ -182,8 +242,10 @@ function stop(sendStop = true) {
   if (workletNode) { try { workletNode.disconnect(); } catch {} workletNode = null; }
   if (micStream) { micStream.getTracks().forEach((t) => t.stop()); micStream = null; }
   if (audioCtx) { audioCtx.close().catch(() => {}); audioCtx = null; }
+  if (!capturing) closeCamera();
   $("btnStart").disabled = false; $("btnStop").disabled = true;
-  log("⏹ Streaming stopped.");
+  $("liveChip").style.display = "none";
+  log("⏹ Call ended.");
 }
 
 // ---- incoming results ------------------------------------------------------
@@ -195,11 +257,25 @@ function handleMsg(m) {
     else if (m.lipsync) log("Lip-sync on — chunks will arrive as MuseTalk video (a few seconds slower each).");
     return;
   }
+  if (m.type === "avatar_result") {
+    capturing = false; $("btnFace").disabled = false;
+    if (m.ok) {
+      setFaceStatus("✅ Avatar ready — press Start call and speak. Your face will speak the translation.");
+      log("✅ Avatar ready — lip-sync is live.");
+      if (!$("lipSync").checked) { $("lipSync").checked = true; sendConfig(); }
+    } else {
+      setFaceStatus("Avatar not ready: " + (m.message || "unknown error"));
+      log("Avatar setup failed: " + (m.message || "?"), "err");
+    }
+    return;
+  }
   if (m.type === "result") {
-    addCaption("srcCap", m.transcript, m.seq);
-    addCaption("tgtCap", m.translated, m.seq);
+    if (m.transcript) { addCaption("srcCap", m.transcript, m.seq); $("capOverlaySrc").textContent = m.transcript; }
+    if (m.translated) { addCaption("tgtCap", m.translated, m.seq); $("capOverlayTgt").textContent = m.translated; }
     const L = m.latency || {};
-    $("latency").textContent = `Last clip — ASR ${L.asr ?? "?"}s · MT ${L.translation ?? "?"}s · TTS ${L.tts ?? "?"}s` + (L.lipsync != null ? ` · Lip-sync ${L.lipsync}s` : "");
+    const lat = `ASR ${L.asr ?? "?"}s · MT ${L.translation ?? "?"}s · TTS ${L.tts ?? "?"}s` + (L.lipsync != null ? ` · Lip-sync ${L.lipsync}s` : "");
+    $("latency").textContent = "Last clip — " + lat;
+    $("latencyChip").textContent = lat;
     if (m.lipsync_error) log("Lip-sync skipped for clip #" + m.seq + ": " + m.lipsync_error, "err");
     enqueueMedia(m.seq, m.audio_b64, m.video_b64);
     return;
@@ -209,10 +285,10 @@ function handleMsg(m) {
   if (m.type === "pong") return;
   if (m.type === "error") { log("Backend: " + m.message, "err"); if (typeof m.seq === "number") { if (m.seq === expectedSeq) { expectedSeq++; pumpAudio(); } else skippedSeqs.add(m.seq); } return; }
 }
-// Ordered playback: only play the next expected sequence number.
-// v0.4.0: a queue item may carry a MuseTalk video (videoB64). The video has
-// the translated audio muxed in, so when it exists we play the VIDEO (face +
-// voice together) and skip the separate audio for that clip.
+// Ordered playback: only play the next expected sequence number. A queue item
+// may carry a MuseTalk video (videoB64) with the translated audio muxed in —
+// then we play the VIDEO on the stage (face + voice together) and skip the
+// separate audio for that clip.
 function enqueueMedia(seqN, b64, videoB64) {
   if (!b64 && !videoB64) { // silent / text-only clip: advance past it so playback never stalls
     if (seqN === expectedSeq) { expectedSeq++; pumpAudio(); }
@@ -230,18 +306,16 @@ async function pumpAudio() {
   while (skippedSeqs.has(expectedSeq)) { skippedSeqs.delete(expectedSeq); expectedSeq++; }
   let next = playQueue.find((q) => q.seq === expectedSeq);
   if (!next) {
-    // Stall guard (v0.2.1 waited forever on one lost clip): after 4 s, jump to the lowest queued clip.
+    // Stall guard: after 4 s waiting on a lost clip, jump to the lowest queued clip.
     if (playQueue.length && Date.now() - queueWaitSince > 4000) { expectedSeq = Math.min(...playQueue.map((q) => q.seq)); queueWaitSince = Date.now(); next = playQueue.find((q) => q.seq === expectedSeq); }
     else return;
   }
   queueWaitSince = 0;
   playing = true;
   playQueue = playQueue.filter((q) => q !== next);
-  setAvatarTalking(true);
   const finishClip = () => {
     currentAudio = null;
     if (currentVideo) { try { currentVideo.pause(); } catch {} currentVideo = null; }
-    setAvatarTalking(false);
     expectedSeq++; playing = false; pumpAudio();
   };
   const playAudio = async () => {
@@ -259,6 +333,7 @@ async function pumpAudio() {
     const video = $("lipVideo");
     currentVideo = video;
     video.style.display = "block";
+    $("stagePlaceholder").style.display = "none";
     video.src = vUrl;
     const doneV = () => {
       video.onended = null; video.onerror = null;
@@ -285,6 +360,7 @@ $("btnConnect").onclick = connect;
 $("btnDisconnect").onclick = () => disconnect(false);
 $("btnStart").onclick = start;
 $("btnStop").onclick = () => stop(true);
+$("btnFace").onclick = captureFace;
 $("srcLang").onchange = sendConfig;
 $("tgtLang").onchange = sendConfig;
 $("lipSync").onchange = sendConfig;

@@ -95,3 +95,17 @@ silently.
   and plays the audio as before — the voice path never depends on video.
 - If a video fails to play in the browser, the extension falls back to that
   clip's audio automatically.
+
+## v0.5.0 — video-call UI + face capture in the app
+
+- **New light ("white") call-style UI** (Amin's pick over the dark theme): a
+  big call stage with the lip-synced face, subtitle overlay on the video,
+  your own camera as a picture-in-picture self-view, and round call controls
+  (Set up my face / Start call / End).
+- **Face capture lives in the extension now** — no notebook camera needed.
+  "📷 Set up my face" records a 10 s camera clip and uploads it over the
+  same WebSocket (`{type:"avatar"}`); bridge v2.2 saves it as
+  `/content/face.mp4` and runs Step 14's `prepare_avatar()`. The reply
+  (`avatar_result`) drives the on-stage status line. Requires Step 14 to be
+  run in the notebook first; without it the bridge says so and the voice
+  path is unaffected.
