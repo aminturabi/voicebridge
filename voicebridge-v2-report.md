@@ -129,3 +129,13 @@ Amin's feedback on v0.4.0 (with a screenshot): (1) he wants the WHITE/light UI b
 - Tests: `test_bridge_avatar.py` ALL PASS (real validator: accepts avatar, rejects bad format/empty; WS flow with stubbed prep: exact bytes land in /content/face.mp4, prep called, chunk after avatar fine; Step-14-missing path replies with guidance). `test_extension_callui.py` PASS in Chromium with the fake camera: light theme verified, capture produced a real 40 KB avatar message, avatar_result updates the status, a lip-sync video plays on the stage with subtitles and advances the queue. `test_bridge_lipsync.py` regression still ALL PASS.
 
 Live state at build time: Amin's Colab (T4) from the Dec 6 test is still running Steps 1-9 with bridge v2.1 - v0.5.0's capture needs the NEW notebook's bridge (v2.2) + Step 14, so his next Colab run should use the updated notebook from GitHub and run Step 14's setup + code cells.
+
+## Bridge v2.3 - live failure fixes (2026-12-08)
+
+Amin's first real face-capture attempt (his own Colab run, extension v0.5.0) failed: the log showed only "Avatar setup failed: avatar error: TypeError" and "Lip-sync skipped for clip #3: UnboundLocalError", plus a 19x "rate_limited" flood - v2.2 reported only exception class names, so the causes were undiagnosable from the log. Fixes in bridge v2.3 + livetalk:
+
+- **Errors carry their message now**: `_handle_avatar` / `_attach_lipsync` print the full traceback in the notebook and return `Type: message` to the client.
+- **Worker boot**: MuseTalk prints plain-text lines ("Load Checkpoint...") to stdout before its ready JSON; the worker client now skips non-JSON lines while waiting for `{"ready": true}` (verified by a fake-worker test), tolerates stray lines between responses, and the worker's stderr goes to `musetalk_worker.log` (was /dev/null - its crash tracebacks were invisible) whose tail is printed on failure.
+- **Rate limiter**: strict min-interval replaced with a token bucket (burst 6, refill 1 per interval) - a processing stall no longer makes the queued backlog drain into rate-limit rejections.
+
+Tests: test_worker_client.py (fake MuseTalk worker), test_bridge_v23.py (error messages + burst drain), test_bridge_avatar.py and test_bridge_lipsync.py regressions - all PASS (stubbed ML; a real MuseTalk render is still untested and needs a T4 session).
