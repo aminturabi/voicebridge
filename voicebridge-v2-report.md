@@ -139,3 +139,7 @@ Amin's first real face-capture attempt (his own Colab run, extension v0.5.0) fai
 - **Rate limiter**: strict min-interval replaced with a token bucket (burst 6, refill 1 per interval) - a processing stall no longer makes the queued backlog drain into rate-limit rejections.
 
 Tests: test_worker_client.py (fake MuseTalk worker), test_bridge_v23.py (error messages + burst drain), test_bridge_avatar.py and test_bridge_lipsync.py regressions - all PASS (stubbed ML; a real MuseTalk render is still untested and needs a T4 session).
+
+## Notebook cleanup (2026-12-08)
+
+At Amin's request ("remove unnecessary comments and markdown"): the notebook's markdown is now one line per step (18 small cells), the appendix is a 5-bullet limits list (full documentation lives in this report), and comment-only lines are stripped from code cells at build time by `build_v2.py` (inline comments kept). The builder AST-compares every cell before/after stripping and refuses to write if semantics change - so the cleaned notebook is provably the same code. 39 cells (the old "Notes & limits" markdown cell was removed).
