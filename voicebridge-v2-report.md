@@ -143,3 +143,7 @@ Tests: test_worker_client.py (fake MuseTalk worker), test_bridge_v23.py (error m
 ## Notebook cleanup (2026-12-08)
 
 At Amin's request ("remove unnecessary comments and markdown"): the notebook's markdown is now one line per step (18 small cells), the appendix is a 5-bullet limits list (full documentation lives in this report), and comment-only lines are stripped from code cells at build time by `build_v2.py` (inline comments kept). The builder AST-compares every cell before/after stripping and refuses to write if semantics change - so the cleaned notebook is provably the same code. 39 cells (the old "Notes & limits" markdown cell was removed).
+
+## Bridge v2.4 - MPLBACKEND fix (2026-12-08)
+
+The first proper end-to-end lip-sync test (T4, 2026-12-08 01:24-02:11 PKT) found why avatar prep had been failing: Colab exports `MPLBACKEND=module://matplotlib_inline.backend_inline`, the MuseTalk conda-env subprocesses inherited it, and that env's matplotlib rejects the value at import time (mmpose -> xtcocotools -> matplotlib.pyplot), so both `prepare_avatar()` and the worker died before any model loaded. Fix: livetalk.py now launches every MuseTalk subprocess with a scrubbed env (`MPLBACKEND=Agg`). Everything else in that test passed: T4 on first attempt, Steps 1-5/7/8 clean, Step 14 setup 486 s, Chinese TTS fine.
