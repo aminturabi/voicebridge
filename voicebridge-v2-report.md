@@ -147,3 +147,7 @@ At Amin's request ("remove unnecessary comments and markdown"): the notebook's m
 ## Bridge v2.4 - MPLBACKEND fix (2026-12-08)
 
 The first proper end-to-end lip-sync test (T4, 2026-12-08 01:24-02:11 PKT) found why avatar prep had been failing: Colab exports `MPLBACKEND=module://matplotlib_inline.backend_inline`, the MuseTalk conda-env subprocesses inherited it, and that env's matplotlib rejects the value at import time (mmpose -> xtcocotools -> matplotlib.pyplot), so both `prepare_avatar()` and the worker died before any model loaded. Fix: livetalk.py now launches every MuseTalk subprocess with a scrubbed env (`MPLBACKEND=Agg`). Everything else in that test passed: T4 on first attempt, Steps 1-5/7/8 clean, Step 14 setup 486 s, Chinese TTS fine.
+
+## Bridge v2.5 - worker protocol fix (2026-12-08)
+
+Retest with v2.4 (T4, 02:17-03:04 PKT): the MPLBACKEND fix worked - avatar preparation SUCCEEDED for the first time (320.2 s, real synced sample clip_0.mp4 produced) and the persistent worker booted. The live render then failed deterministically: MuseTalk's inference path prints non-JSON lines to the worker's stdout (its protocol channel), and livetalk.py's render() did a bare json.loads on each line, so the first stray line raised JSONDecodeError and killed the worker. Fix, both ends: (1) the worker now reserves a duplicated fd 1 for JSON replies only and sends every other print to stderr; (2) render() skips non-JSON lines instead of dying on them. Local worker-client test now also covers a mid-render stray line.
