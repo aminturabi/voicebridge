@@ -1,4 +1,5 @@
 // VoiceBridge AI — translator app logic (Manifest V3, no build step).
+// v0.5.1: chunk brake (no busy flood), reconnect backoff fixed, close reason logged.
 // v0.5.0: video-call UI (light theme, call stage, subtitle overlay, self-view)
 // + in-extension face capture: records a 10 s camera clip and uploads it to
 // the bridge, which prepares the MuseTalk avatar from it.
@@ -6,6 +7,7 @@ const $ = (id) => document.getElementById(id);
 
 let ws = null;
 let seq = 0;
+let inFlight = 0;   // chunks sent, result/error not yet back (brake input)
 let streaming = false;
 let micStream = null;
 let audioCtx = null;
@@ -94,16 +96,22 @@ function connect() {
   const wsUrl = backendUrl.replace(/^http/, "ws") + "/ws/translate";
   ws = new WebSocket(wsUrl);
   ws.onopen = () => {
-    setStatus("connected"); reconnectDelay = 1000;
+    setStatus("connected");
+    // NOTE: reconnectDelay resets on "ready" (auth success), NOT here: a
+    // server that accepts the socket then refuses it (e.g. too many
+    // connections) used to reset the backoff every attempt, so retries
+    // hammered every ~2 s forever (live 2026-12-10).
     log("WebSocket connected — waiting for auth.");
     // NOTE: do NOT sendConfig() here. The v2 server expects {type:"auth"} as the
     // FIRST message and closes the connection on anything else (4401).
   };
   ws.onmessage = (e) => { try { handleMsg(JSON.parse(e.data)); } catch (err) { log("Bad message from backend.", "err"); } };
-  ws.onclose = () => {
+  ws.onclose = (e) => {
     setStatus("disconnected");
     if (streaming) stop(false);
-    log("Connection closed.", "err");
+    const why = (e && e.reason) ? ": " + e.reason : "";
+    const code = (e && e.code && e.code !== 1000) ? " (code " + e.code + ")" : "";
+    log("Connection closed" + why + code + ".", "err");
     scheduleReconnect();
   };
   ws.onerror = () => { setStatus("error"); log("Connection error — is the Colab tunnel still up?", "err"); };
@@ -219,7 +227,7 @@ async function start() {
   workletNode.port.postMessage({ sampleRate: audioCtx.sampleRate });
   workletNode.port.onmessage = (e) => sendChunk(e.data);
   src.connect(workletNode);
-  streaming = true; seq = 0; expectedSeq = 0; playQueue = []; skippedSeqs.clear(); queueWaitSince = 0;
+  streaming = true; seq = 0; inFlight = 0; expectedSeq = 0; playQueue = []; skippedSeqs.clear(); queueWaitSince = 0;
   $("btnStart").disabled = true; $("btnStop").disabled = false;
   $("liveChip").style.display = "block";
   showSelfView();
@@ -227,6 +235,12 @@ async function start() {
 }
 function sendChunk(f32) {
   if (!streaming || !ws || ws.readyState !== 1) return;
+  // Brake: the bridge processes one chunk at a time and holds at most 2.
+  // Sending into a jam only earns "busy" rejections and dropped speech
+  // (live 2026-12-10: a busy flood while the MuseTalk worker booted).
+  // Hold new chunks until results come back; seq stays contiguous.
+  if (inFlight >= 2) return;
+  inFlight++;
   ws.send(JSON.stringify({ type: "chunk", seq: seq++, audio_b64: f32ToB64(f32), sample_rate: 16000 }));
 }
 function stop(sendStop = true) {
@@ -250,7 +264,7 @@ function stop(sendStop = true) {
 
 // ---- incoming results ------------------------------------------------------
 function handleMsg(m) {
-  if (m.type === "ready") { authed = true; log("Backend ready."); sendConfig(); return; }
+  if (m.type === "ready") { authed = true; reconnectDelay = 1000; log("Backend ready."); sendConfig(); return; }
   if (m.type === "config_ack") {
     log(`Backend config: source=${m.source_lang || "auto"} target=${m.target_lang}`);
     if (m.lipsync && !m.lipsync_available) log("Lip-sync is ON here, but the notebook has not loaded MuseTalk yet — run Step 14 there. Chunks will stay audio-only until then.", "err");
@@ -270,6 +284,7 @@ function handleMsg(m) {
     return;
   }
   if (m.type === "result") {
+    inFlight = Math.max(0, inFlight - 1);
     if (m.transcript) { addCaption("srcCap", m.transcript, m.seq); $("capOverlaySrc").textContent = m.transcript; }
     if (m.translated) { addCaption("tgtCap", m.translated, m.seq); $("capOverlayTgt").textContent = m.translated; }
     const L = m.latency || {};
@@ -283,7 +298,7 @@ function handleMsg(m) {
   if (m.type === "auth_required") { if (backendToken) ws.send(JSON.stringify({ type: "auth", token: backendToken })); else log("Backend wants an access token — paste it and reconnect.", "err"); return; }
   if (m.type === "auth_failed") { authFailed = true; setStatus("error"); log("Access token rejected — re-run the bridge cell and paste the NEW token.", "err"); return; }
   if (m.type === "pong") return;
-  if (m.type === "error") { log("Backend: " + m.message, "err"); if (typeof m.seq === "number") { if (m.seq === expectedSeq) { expectedSeq++; pumpAudio(); } else skippedSeqs.add(m.seq); } return; }
+  if (m.type === "error") { log("Backend: " + m.message, "err"); if (typeof m.seq === "number") { inFlight = Math.max(0, inFlight - 1); if (m.seq === expectedSeq) { expectedSeq++; pumpAudio(); } else skippedSeqs.add(m.seq); } return; }
 }
 // Ordered playback: only play the next expected sequence number. A queue item
 // may carry a MuseTalk video (videoB64) with the translated audio muxed in —
