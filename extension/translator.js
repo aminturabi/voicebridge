@@ -1,4 +1,7 @@
 // VoiceBridge AI — translator app logic (Manifest V3, no build step).
+// v0.5.2: call auto-resumes after reconnect; face capture has a 5-min timeout;
+// mic-start failures no longer leak the mic/audio context; code-1006 double
+// log collapsed + dead-tunnel guidance after 3 in a row; worklet resampling fixed.
 // v0.5.1: chunk brake (no busy flood), reconnect backoff fixed, close reason logged.
 // v0.5.0: video-call UI (light theme, call stage, subtitle overlay, self-view)
 // + in-extension face capture: records a 10 s camera clip and uploads it to
@@ -27,6 +30,9 @@ let currentVideo = null;
 let queueWaitSince = 0;
 let camStream = null;     // self-view / face-capture camera stream
 let capturing = false;
+let captureTimer = null;  // 5-min face-setup timeout (fix 7)
+let callActive = false;   // a call was in progress when the socket dropped (auto-resume, fix 6)
+let consec1006 = 0;       // consecutive abnormal (1006) closes (dead-tunnel guidance, fix 10)
 const FACE_REC_MS = () => (window.__FACE_REC_MS || 10000);
 
 // ---- tiny helpers ---------------------------------------------------------
@@ -108,17 +114,31 @@ function connect() {
   ws.onmessage = (e) => { try { handleMsg(JSON.parse(e.data)); } catch (err) { log("Bad message from backend.", "err"); } };
   ws.onclose = (e) => {
     setStatus("disconnected");
+    // stop(false) tears the mic down but leaves callActive alone, so the
+    // "ready" handler can resume the call once the socket is back (fix 6).
     if (streaming) stop(false);
+    _resetCapture(); // a dropped socket can never deliver avatar_result (fix 7)
     const why = (e && e.reason) ? ": " + e.reason : "";
     const code = (e && e.code && e.code !== 1000) ? " (code " + e.code + ")" : "";
     log("Connection closed" + why + code + ".", "err");
+    // 1006 = abnormal close (handshake never completed / tunnel dead). Count
+    // consecutive ones; after 3, say plainly what to do (fix 10).
+    if (e && e.code === 1006) {
+      consec1006++;
+      if (consec1006 === 3) log("Tunnel looks dead — re-run the bridge cell in Colab and paste the NEW URL + token.", "err");
+    } else {
+      consec1006 = 0;
+    }
     scheduleReconnect();
   };
-  ws.onerror = () => { setStatus("error"); log("Connection error — is the Colab tunnel still up?", "err"); };
+  // No log here: onerror fires for the SAME event onclose reports, so logging
+  // in both printed two lines per failed attempt (fix 10). onclose carries it.
+  ws.onerror = () => { setStatus("error"); };
 }
 function disconnect(silent) {
   authed = false;
   clearTimeout(reconnectTimer);
+  _resetCapture();
   if (ws) { ws.onclose = null; try { ws.close(); } catch {} ws = null; }
   if (!silent) { setStatus("disconnected"); log("Disconnected."); }
 }
@@ -162,6 +182,16 @@ async function showSelfView() {
     await v.play().catch(() => {});
   } catch (_) { /* camera is cosmetic during a call — audio still works */ }
 }
+function _resetCapture(msg) {
+  // End a face-setup attempt and free the button: called on avatar_result,
+  // on timeout, on disconnect, and on capture failure. Without this a
+  // connection drop mid-prep left `capturing` true and the button disabled
+  // until the page was reloaded.
+  capturing = false;
+  clearTimeout(captureTimer); captureTimer = null;
+  $("btnFace").disabled = false;
+  if (msg) setFaceStatus(msg);
+}
 async function captureFace() {
   if (capturing) return;
   if (!ws || ws.readyState !== 1 || !authed) { log("Connect to the backend first, then set up your face.", "err"); return; }
@@ -171,6 +201,15 @@ async function captureFace() {
   } catch (e) { log("Camera blocked — allow camera access for this page, then try again.", "err"); return; }
   capturing = true;
   $("btnFace").disabled = true;
+  // 5-minute timeout: if the connection drops mid-prep no avatar_result ever
+  // arrives, so without this the button stays disabled until reload.
+  clearTimeout(captureTimer);
+  captureTimer = setTimeout(() => {
+    if (capturing) {
+      _resetCapture("Face setup timed out (5 min) — the connection may have dropped. Reconnect and try again.");
+      log("Face setup timed out — no answer from the notebook in 5 minutes.", "err");
+    }
+  }, 5 * 60 * 1000);
   const cam = $("camVideo");
   cam.srcObject = stream; cam.style.display = "block";
   $("stagePlaceholder").style.display = "none";
@@ -178,7 +217,15 @@ async function captureFace() {
   const secs = Math.round(FACE_REC_MS() / 1000);
   setFaceStatus(`Recording your face for ${secs}s — look at the camera, keep your whole face in frame, stay still-ish.`);
   log(`📷 Recording your face (${secs}s)…`);
-  const rec = new MediaRecorder(stream, { mimeType: "video/webm" });
+  let rec;
+  try {
+    rec = new MediaRecorder(stream, { mimeType: "video/webm" });
+  } catch (e) {
+    log("This browser cannot record a face clip (MediaRecorder failed: " + (e && e.message || e) + ").", "err");
+    _resetCapture("Face capture is not supported in this browser.");
+    if (!streaming) closeCamera();
+    return;
+  }
   const chunks = [];
   rec.ondataavailable = (e) => { if (e.data && e.data.size) chunks.push(e.data); };
   const stopped = new Promise((r) => { rec.onstop = r; });
@@ -195,9 +242,10 @@ async function captureFace() {
   } catch (e) {
     setFaceStatus("Could not send the face clip — try again.");
     log("Face upload failed: " + (e && e.message || e), "err");
-    capturing = false; $("btnFace").disabled = false;
+    _resetCapture();
   }
-  // capturing stays true until avatar_result arrives (or the user retries)
+  // capturing stays true until avatar_result arrives, the timeout fires,
+  // or the connection drops (all of which reset it now).
 }
 
 // ---- microphone streaming (16 kHz mono PCM via packaged AudioWorklet) -----
@@ -207,12 +255,17 @@ async function start() {
   if (streaming) return;
   log("Requesting microphone access… (if a permission prompt appears in the address bar, allow it)");
   sendConfig();
+  const micP = navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
   try {
     micStream = await Promise.race([
-      navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } }),
+      micP,
       new Promise((_, rej) => setTimeout(() => rej(Object.assign(new Error("mic prompt timed out"), { name: "TimeoutError" })), 20000)),
     ]);
   } catch (e) {
+    // If the mic resolves LATE (after the timeout won the race) its stream
+    // would otherwise leak unowned - stop it unless it became our micStream.
+    micP.then((s) => { if (s !== micStream) s.getTracks().forEach((t) => t.stop()); }).catch(() => {});
+    if (micStream) { micStream.getTracks().forEach((t) => t.stop()); micStream = null; }
     if (e && e.name === "TimeoutError") log("Mic request timed out — the browser's permission prompt may be waiting unanswered in the address bar. Allow the mic, then press Start again.", "err");
     else log("Microphone blocked — allow mic access for this page.", "err");
     return;
@@ -220,14 +273,24 @@ async function start() {
   audioCtx = new (window.AudioContext || window.webkitAudioContext)();
   try {
     await audioCtx.audioWorklet.addModule(chrome.runtime.getURL("pcm-worklet.js"));
-  } catch (e) { log("Audio capture failed to start (" + (e && e.message || e) + "). Reload the extension page and try again.", "err"); return; }
+  } catch (e) {
+    log("Audio capture failed to start (" + (e && e.message || e) + "). Reload the extension page and try again.", "err");
+    // The old code returned here leaking both: the mic was already open and
+    // the AudioContext already created. Stop/close them (fix 8).
+    if (micStream) { micStream.getTracks().forEach((t) => t.stop()); micStream = null; }
+    if (audioCtx) { audioCtx.close().catch(() => {}); audioCtx = null; }
+    return;
+  }
   try { if (audioCtx.state === "suspended") await audioCtx.resume(); } catch (_) {}
   const src = audioCtx.createMediaStreamSource(micStream);
   workletNode = new AudioWorkletNode(audioCtx, "vb-pcm");
+  // The sample rate goes to the worklet BEFORE the node is connected, so the
+  // first buffer is already resampled at the right rate (the worklet also
+  // reads the AudioWorkletGlobalScope sampleRate as its initial value).
   workletNode.port.postMessage({ sampleRate: audioCtx.sampleRate });
   workletNode.port.onmessage = (e) => sendChunk(e.data);
   src.connect(workletNode);
-  streaming = true; seq = 0; inFlight = 0; expectedSeq = 0; playQueue = []; skippedSeqs.clear(); queueWaitSince = 0;
+  streaming = true; callActive = true; seq = 0; inFlight = 0; expectedSeq = 0; playQueue = []; skippedSeqs.clear(); queueWaitSince = 0;
   $("btnStart").disabled = true; $("btnStop").disabled = false;
   $("liveChip").style.display = "block";
   showSelfView();
@@ -246,6 +309,9 @@ function sendChunk(f32) {
 function stop(sendStop = true) {
   if (!streaming) return;
   streaming = false;
+  // Manual End (sendStop=true) cancels any auto-resume. A socket drop calls
+  // stop(false), which leaves callActive set so the call resumes on reconnect.
+  if (sendStop) callActive = false;
   playQueue = []; skippedSeqs.clear(); queueWaitSince = 0;
   if (currentAudio) { try { currentAudio.pause(); } catch {} currentAudio = null; }
   if (currentVideo) { try { currentVideo.pause(); } catch {} currentVideo = null; }
@@ -264,7 +330,16 @@ function stop(sendStop = true) {
 
 // ---- incoming results ------------------------------------------------------
 function handleMsg(m) {
-  if (m.type === "ready") { authed = true; reconnectDelay = 1000; log("Backend ready."); sendConfig(); return; }
+  if (m.type === "ready") {
+    authed = true; reconnectDelay = 1000; consec1006 = 0;
+    log("Backend ready."); sendConfig();
+    // Auto-resume: if a call was in progress when the socket dropped, the
+    // checkbox promised auto-reconnect - restart the call now (start()
+    // resets seq/inFlight/expectedSeq/playQueue). Never auto-start a call
+    // that was never started (callActive is false then).
+    if (callActive && !streaming) { log("Connection back — resuming your call…"); start(); }
+    return;
+  }
   if (m.type === "config_ack") {
     log(`Backend config: source=${m.source_lang || "auto"} target=${m.target_lang}`);
     if (m.lipsync && !m.lipsync_available) log("Lip-sync is ON here, but the notebook has not loaded MuseTalk yet — run Step 14 there. Chunks will stay audio-only until then.", "err");
@@ -272,7 +347,7 @@ function handleMsg(m) {
     return;
   }
   if (m.type === "avatar_result") {
-    capturing = false; $("btnFace").disabled = false;
+    _resetCapture();
     if (m.ok) {
       setFaceStatus("✅ Avatar ready — press Start call and speak. Your face will speak the translation.");
       log("✅ Avatar ready — lip-sync is live.");
